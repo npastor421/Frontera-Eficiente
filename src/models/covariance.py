@@ -16,7 +16,11 @@ from typing import Optional, Union
 
 import numpy as np
 import pandas as pd
-from sklearn.covariance import LedoitWolf
+
+try:
+    from sklearn.covariance import LedoitWolf as _SklearnLedoitWolf
+except ImportError:
+    _SklearnLedoitWolf = None
 
 
 class CovarianceMethod(str, Enum):
@@ -152,7 +156,9 @@ def ledoit_wolf_constant_correlation(
         if returns.isna().any().any():
             raise ValueError("Input returns contain NaN values.")
         cols = returns.columns
-        x = returns.values
+        x = np.asarray(returns.values, dtype=np.float64)
+        if not np.isfinite(x).all():
+            raise ValueError("Input returns contain non-finite (Inf) values.")
     else:
         x = np.asarray(returns, dtype=np.float64)
         if x.ndim == 1:
@@ -161,6 +167,8 @@ def ledoit_wolf_constant_correlation(
             raise ValueError("Input returns array is empty.")
         if np.isnan(x).any():
             raise ValueError("Input returns array contains NaN values.")
+        if not np.isfinite(x).all():
+            raise ValueError("Input returns array contains non-finite (Inf) values.")
         cols = None
 
     t_obs, n_assets = x.shape
@@ -248,6 +256,55 @@ def ledoit_wolf_constant_correlation(
     return sigma_ann, delta
 
 
+def _ledoit_wolf_diagonal_numpy(x: np.ndarray) -> tuple[np.ndarray, float]:
+    """
+    Pure-NumPy analytical Ledoit-Wolf (2004) shrinkage toward scaled identity target.
+
+    Reference:
+        Olivier Ledoit and Michael Wolf (2004).
+        "A well-conditioned estimator for large-dimensional covariance matrices",
+        Journal of Multivariate Analysis, 88(2), 365-411.
+
+    Matches `sklearn.covariance.LedoitWolf(assume_centered=False)` to machine precision
+    without requiring scikit-learn at runtime.
+    """
+    t_obs, n_assets = x.shape
+    y = x - np.mean(x, axis=0, keepdims=True)
+
+    # Scale-invariant preprocessing to prevent overflow/underflow in fourth moments
+    # and reject pure floating-point rounding noise (e.g., pct_change ULP noise on CASH).
+    x_abs_max = float(np.max(np.abs(x)))
+    scale = float(np.max(np.abs(y)))
+    if scale == 0.0 or scale <= 1e-11 * x_abs_max:
+        return np.zeros((n_assets, n_assets), dtype=np.float64), 0.0
+
+    y_scaled = y / scale
+    emp_cov_scaled = (y_scaled.T @ y_scaled) / float(t_obs)
+
+    mu = float(np.trace(emp_cov_scaled)) / float(n_assets)
+    diff = emp_cov_scaled.copy()
+    diff.flat[:: n_assets + 1] -= mu
+    delta_sq = float(np.sum(diff ** 2)) / float(n_assets)
+
+    if delta_sq <= 1e-30 or np.isnan(delta_sq):
+        sigma = emp_cov_scaled * (scale ** 2)
+        return sigma, 0.0
+
+    # Asymptotic variance estimator b_bar^2 = (1 / (N * T)) * (1/T sum_t ||y_t||^4 - ||S||_F^2)
+    row_sq_norms = np.sum(y_scaled ** 2, axis=1)
+    sum_fourth = float(np.sum(row_sq_norms ** 2)) / float(t_obs)
+    frob_sq = float(np.sum(emp_cov_scaled ** 2))
+    beta_bar = max(0.0, (sum_fourth - frob_sq) / float(n_assets * t_obs))
+
+    beta = min(beta_bar, delta_sq)
+    shrinkage = float(np.clip(beta / delta_sq, 0.0, 1.0))
+
+    shrunk_scaled = (1.0 - shrinkage) * emp_cov_scaled
+    shrunk_scaled.flat[:: n_assets + 1] += shrinkage * mu
+    sigma = shrunk_scaled * (scale ** 2)
+    return sigma, shrinkage
+
+
 def ledoit_wolf_diagonal(
     returns: pd.DataFrame | np.ndarray,
     ann_factor: int = 252,
@@ -255,7 +312,9 @@ def ledoit_wolf_diagonal(
     """
     Calculate Ledoit-Wolf shrinkage covariance with Diagonal / Scaled Identity target.
 
-    Uses `sklearn.covariance.LedoitWolf` under the hood.
+    Uses `sklearn.covariance.LedoitWolf` when scikit-learn is installed, and falls
+    back seamlessly to the exact analytical Ledoit-Wolf (2004) NumPy implementation
+    when scikit-learn is unavailable.
 
     Parameters
     ----------
@@ -279,7 +338,9 @@ def ledoit_wolf_diagonal(
         if returns.isna().any().any():
             raise ValueError("Input returns contain NaN values.")
         cols = returns.columns
-        x = returns.values
+        x = np.asarray(returns.values, dtype=np.float64)
+        if not np.isfinite(x).all():
+            raise ValueError("Input returns contain non-finite (Inf) values.")
     else:
         x = np.asarray(returns, dtype=np.float64)
         if x.ndim == 1:
@@ -288,6 +349,8 @@ def ledoit_wolf_diagonal(
             raise ValueError("Input returns array is empty.")
         if np.isnan(x).any():
             raise ValueError("Input returns array contains NaN values.")
+        if not np.isfinite(x).all():
+            raise ValueError("Input returns array contains non-finite (Inf) values.")
         cols = None
 
     t_obs, n_assets = x.shape
@@ -301,12 +364,16 @@ def ledoit_wolf_diagonal(
             return pd.DataFrame(mat, index=cols, columns=cols), 0.0
         return mat, 0.0
 
-    lw = LedoitWolf(assume_centered=False)
-    lw.fit(x)
+    if _SklearnLedoitWolf is not None:
+        lw = _SklearnLedoitWolf(assume_centered=False)
+        lw.fit(x)
+        sigma_raw = lw.covariance_
+        delta = float(lw.shrinkage_)
+    else:
+        sigma_raw, delta = _ledoit_wolf_diagonal_numpy(x)
 
-    sigma_ann = lw.covariance_ * ann_factor
+    sigma_ann = sigma_raw * ann_factor
     sigma_ann = (sigma_ann + sigma_ann.T) / 2.0
-    delta = float(lw.shrinkage_)
 
     if is_df:
         return pd.DataFrame(sigma_ann, index=cols, columns=cols), delta
@@ -353,7 +420,9 @@ def ewma_covariance(
         if returns.isna().any().any():
             raise ValueError("Input returns contain NaN values.")
         cols = returns.columns
-        x = returns.values
+        x = np.asarray(returns.values, dtype=np.float64)
+        if not np.isfinite(x).all():
+            raise ValueError("Input returns contain non-finite (Inf) values.")
     else:
         x = np.asarray(returns, dtype=np.float64)
         if x.ndim == 1:
@@ -362,6 +431,8 @@ def ewma_covariance(
             raise ValueError("Input returns array is empty.")
         if np.isnan(x).any():
             raise ValueError("Input returns array contains NaN values.")
+        if not np.isfinite(x).all():
+            raise ValueError("Input returns array contains non-finite (Inf) values.")
         cols = None
 
     t_obs, n_assets = x.shape

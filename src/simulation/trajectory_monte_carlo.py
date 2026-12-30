@@ -123,6 +123,10 @@ def run_trajectory_monte_carlo(
         t_hist = H.shape[0]
         if t_hist < 5:
             raise ValueError(f"historical_returns has too few observations ({t_hist}) for bootstrapping")
+        if H.shape[1] != k:
+            raise ValueError(
+                f"historical_returns column count ({H.shape[1]}) must match weights length ({k})."
+            )
 
         # Historical portfolio daily returns
         h_p = H @ w  # Shape: (t_hist,)

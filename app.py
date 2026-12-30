@@ -13,6 +13,7 @@ Production-grade Streamlit web application providing:
 from __future__ import annotations
 
 import datetime
+import hashlib
 import io
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -338,6 +339,46 @@ def _load_saved_portfolio_to_matrix(portfolio_id: str) -> None:
     st.session_state["portfolio_matrix_df"] = new_df
 
 
+def _rebalance_rounded_pcts(
+    rows: List[Dict[str, Any]],
+    prefer_idx: Optional[int] = None,
+    allow_negative: bool = False,
+) -> None:
+    """
+    Adjust rounding residual so `Ponderación (%)` sums to exactly 100.00%
+    without pushing any long-only 0.00% weight negative.
+    """
+    if not rows:
+        return
+    diff = round(100.0 - sum(float(r.get("Ponderación (%)", 0.0)) for r in rows), 2)
+    if abs(diff) == 0.0:
+        return
+
+    if prefer_idx is not None and 0 <= prefer_idx < len(rows):
+        candidate_val = round(float(rows[prefer_idx].get("Ponderación (%)", 0.0)) + diff, 2)
+        if allow_negative or candidate_val >= 0.0:
+            rows[prefer_idx]["Ponderación (%)"] = candidate_val
+            return
+
+    # Apply residual to the row with the largest weight (guaranteeing non-negativity when long-only)
+    anchor_idx = max(range(len(rows)), key=lambda i: float(rows[i].get("Ponderación (%)", 0.0)))
+    candidate_val = round(float(rows[anchor_idx].get("Ponderación (%)", 0.0)) + diff, 2)
+    if not allow_negative and candidate_val < 0.0:
+        # Spread negative residual across positive rows if a single row cannot absorb it
+        rem = diff
+        for i in sorted(range(len(rows)), key=lambda idx: float(rows[idx].get("Ponderación (%)", 0.0)), reverse=True):
+            cur = float(rows[i].get("Ponderación (%)", 0.0))
+            if cur <= 0.0 or rem >= 0.0:
+                continue
+            deduct = min(cur, -rem)
+            rows[i]["Ponderación (%)"] = round(cur - deduct, 2)
+            rem = round(rem + deduct, 2)
+            if abs(rem) == 0.0:
+                break
+    else:
+        rows[anchor_idx]["Ponderación (%)"] = candidate_val
+
+
 def _normalize_current_weights() -> None:
     """
     Normalize current active matrix weights to sum exactly to 100%.
@@ -376,26 +417,22 @@ def _normalize_current_weights() -> None:
             for i, r in enumerate(rows):
                 if i != cash_idx:
                     r["Ponderación (%)"] = round((float(r.get("Ponderación (%)", 0.0)) / non_cash_sum) * 100.0, 2)
-            diff = round(100.0 - sum(r["Ponderación (%)"] for r in rows), 2)
-            first_non_cash = [i for i in range(n) if i != cash_idx]
-            if first_non_cash:
-                rows[first_non_cash[-1]]["Ponderación (%)"] = round(rows[first_non_cash[-1]]["Ponderación (%)"] + diff, 2)
+            non_cash_indices = [i for i in range(n) if i != cash_idx]
+            if non_cash_indices:
+                best_non_cash = max(non_cash_indices, key=lambda idx: float(rows[idx]["Ponderación (%)"]))
+                _rebalance_rounded_pcts(rows, prefer_idx=best_non_cash, allow_negative=False)
     else:
         # Standard proportional normalization
         total = sum([float(r.get("Ponderación (%)", 0.0)) for r in rows])
         if total > 1e-6:
             for r in rows:
                 r["Ponderación (%)"] = round((float(r.get("Ponderación (%)", 0.0)) / total) * 100.0, 2)
-            diff = round(100.0 - sum(r["Ponderación (%)"] for r in rows), 2)
-            if len(rows) > 0:
-                rows[-1]["Ponderación (%)"] = round(rows[-1]["Ponderación (%)"] + diff, 2)
+            _rebalance_rounded_pcts(rows, allow_negative=any(float(r["Ponderación (%)"]) < 0.0 for r in rows))
         else:
             eq = round(100.0 / n, 2) if n > 0 else 100.0
             for r in rows:
                 r["Ponderación (%)"] = eq
-            diff = round(100.0 - sum(r["Ponderación (%)"] for r in rows), 2)
-            if len(rows) > 0:
-                rows[-1]["Ponderación (%)"] = round(rows[-1]["Ponderación (%)"] + diff, 2)
+            _rebalance_rounded_pcts(rows, allow_negative=False)
 
     new_df = pd.DataFrame(rows)
     st.session_state["portfolio_matrix_df"] = new_df
@@ -411,21 +448,31 @@ def _normalize_current_weights() -> None:
 def _apply_optimal_weights_by_type(opt_type: str) -> None:
     """Set matrix weights to optimized weights (Max Sharpe or GMV)."""
     target_weights = st.session_state.get(f"opt_weights_{opt_type}")
-    if target_weights is None:
+    target_map = st.session_state.get(f"opt_weights_{opt_type}_map")
+    if target_weights is None and not target_map:
         return
     current_df = st.session_state.get("portfolio_matrix_df")
     if current_df is None or current_df.empty:
         return
     rows = current_df.to_dict(orient="records")
-    norm_w = {}
     for i, r in enumerate(rows):
-        pct = float(target_weights[i] * 100.0) if i < len(target_weights) else 0.0
+        ticker_key = str(r["Ticker"]).strip().upper()
+        if isinstance(target_map, dict) and ticker_key in target_map:
+            pct = float(target_map[ticker_key] * 100.0)
+        elif target_weights is not None and i < len(target_weights):
+            pct = float(target_weights[i] * 100.0)
+        else:
+            pct = 0.0
         r["Ponderación (%)"] = round(pct, 2)
-        norm_w[str(r["Ticker"]).strip().upper()] = float(pct / 100.0)
 
-    diff = round(100.0 - sum(r["Ponderación (%)"] for r in rows), 2)
-    if abs(diff) < 0.05 and len(rows) > 0:
-        rows[-1]["Ponderación (%)"] = round(rows[-1]["Ponderación (%)"] + diff, 2)
+    has_neg_opt = any(float(r["Ponderación (%)"]) < 0.0 for r in rows)
+    _rebalance_rounded_pcts(rows, allow_negative=has_neg_opt)
+
+    norm_w = {
+        str(r["Ticker"]).strip().upper(): float(r["Ponderación (%)"]) / 100.0
+        for r in rows
+        if str(r.get("Ticker", "")).strip()
+    }
 
     new_df = pd.DataFrame(rows)
     st.session_state["portfolio_matrix_df"] = new_df
@@ -445,9 +492,7 @@ def _apply_equal_weights() -> None:
     eq = round(100.0 / n, 2) if n > 0 else 100.0
     for r in rows:
         r["Ponderación (%)"] = eq
-    diff = round(100.0 - sum(r["Ponderación (%)"] for r in rows), 2)
-    if abs(diff) < 0.05 and len(rows) > 0:
-        rows[-1]["Ponderación (%)"] = round(rows[-1]["Ponderación (%)"] + diff, 2)
+    _rebalance_rounded_pcts(rows, allow_negative=False)
 
     new_df = pd.DataFrame(rows)
     st.session_state["portfolio_matrix_df"] = new_df
@@ -526,13 +571,12 @@ def _remove_asset_from_portfolio(
             for r in rows:
                 r["Ponderación (%)"] = round(float(r.get("Ponderación (%)", 0.0)) + share, 2)
 
-    # Balance rounding difference so sum is strictly 100.00%
-    diff = round(100.0 - sum(float(r.get("Ponderación (%)", 0.0)) for r in rows), 2)
-    if abs(diff) > 0.0 and len(rows) > 0:
-        if cash_indices:
-            rows[cash_indices[0]]["Ponderación (%)"] = round(float(rows[cash_indices[0]]["Ponderación (%)"]) + diff, 2)
-        else:
-            rows[-1]["Ponderación (%)"] = round(float(rows[-1]["Ponderación (%)"]) + diff, 2)
+    # Balance rounding difference so sum is strictly 100.00% without creating negative weights
+    _rebalance_rounded_pcts(
+        rows,
+        prefer_idx=cash_indices[0] if cash_indices else None,
+        allow_negative=any(float(r.get("Ponderación (%)", 0.0)) < 0.0 for r in rows),
+    )
 
     clean_rows = [
         {"Ticker": str(r.get("Ticker", "")).strip().upper(), "Ponderación (%)": float(r.get("Ponderación (%)", 0.0))}
@@ -578,25 +622,55 @@ with st.sidebar:
     clean_prices_df = None
     daily_returns_df = None
 
+    if data_source != "Carga Manual (CSV / Excel)":
+        st.session_state.pop("last_uploaded_manual_file", None)
+
     if data_source == "Carga Manual (CSV / Excel)":
         uploaded_file = st.file_uploader(
             "Subir archivo de precios históricos (.csv o .xlsx)",
             type=["csv", "xlsx", "xls"],
         )
-        if uploaded_file is not None:
+        if uploaded_file is None:
+            st.session_state.pop("last_uploaded_manual_file", None)
+        else:
             try:
                 file_bytes = uploaded_file.read()
                 raw_df = load_manual_file(file_bytes, filename=uploaded_file.name)
                 clean_prices_df, daily_returns_df = clean_and_align_prices(raw_df)
+                upper_cols = [str(c).strip().upper() for c in clean_prices_df.columns]
+                clean_prices_df.columns = upper_cols
+                daily_returns_df.columns = upper_cols
+                # Deduplicate columns if file had case-colliding headers (e.g. aapl and AAPL)
+                clean_prices_df = clean_prices_df.loc[:, ~clean_prices_df.columns.duplicated(keep="first")]
+                daily_returns_df = daily_returns_df.loc[:, ~daily_returns_df.columns.duplicated(keep="first")]
                 file_tickers = list(clean_prices_df.columns)
-                st.session_state["tickers"] = file_tickers
-                st.session_state["num_assets"] = len(file_tickers)
-                st.session_state["num_assets_selector"] = len(file_tickers)
-                st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
-                st.session_state["portfolio_matrix_df"] = pd.DataFrame({
-                    "Ticker": file_tickers,
-                    "Ponderación (%)": [round(100.0 / len(file_tickers), 2)] * len(file_tickers),
-                })
+
+                file_sig = (uploaded_file.name, hashlib.sha256(file_bytes).hexdigest())
+                curr_matrix_df = st.session_state.get("portfolio_matrix_df")
+                curr_matrix_tickers = (
+                    {str(t).strip().upper() for t in curr_matrix_df["Ticker"] if str(t).strip()}
+                    if curr_matrix_df is not None and not curr_matrix_df.empty
+                    else set()
+                )
+                has_overlap = bool(curr_matrix_tickers & set(file_tickers))
+                if st.session_state.get("last_uploaded_manual_file") != file_sig or not has_overlap:
+                    n_file = len(file_tickers)
+                    eq_w = round(100.0 / n_file, 2) if n_file > 0 else 100.0
+                    init_rows = [{"Ticker": t, "Ponderación (%)": eq_w} for t in file_tickers]
+                    _rebalance_rounded_pcts(init_rows, allow_negative=False)
+                    init_weights_pct = [r["Ponderación (%)"] for r in init_rows]
+                    st.session_state["last_uploaded_manual_file"] = file_sig
+                    st.session_state["tickers"] = file_tickers
+                    st.session_state["num_assets"] = n_file
+                    st.session_state["num_assets_selector"] = n_file
+                    st.session_state["editor_version"] = st.session_state.get("editor_version", 0) + 1
+                    st.session_state["portfolio_matrix_df"] = pd.DataFrame({
+                        "Ticker": file_tickers,
+                        "Ponderación (%)": init_weights_pct,
+                    })
+                    st.session_state["weights"] = {
+                        t: w_pct / 100.0 for t, w_pct in zip(file_tickers, init_weights_pct)
+                    }
                 st.success(f"Archivo cargado con éxito: {len(file_tickers)} activos.")
             except Exception as ex:
                 st.error(f"Error procesando archivo: {ex}")
@@ -655,12 +729,18 @@ with st.sidebar:
     with col_b2:
         max_weight_pct = st.number_input("Peso Máximo por Activo (%)", value=100.0, min_value=0.0, max_value=100.0, step=5.0) / 100.0
 
+    general_lo = min_weight_pct if allow_short else max(0.0, min_weight_pct)
+    general_hi = max_weight_pct
+    if general_lo > general_hi:
+        st.warning("⚠️ El peso mínimo por activo no puede superar el máximo. Se usará el mínimo como ambos.")
+        general_hi = general_lo
+
     n_curr = max(1, len(st.session_state.get("tickers", [1, 2])))
     min_req_max = 1.0 / n_curr
-    if max_weight_pct < min_req_max - 1e-5:
+    if general_hi < min_req_max - 1e-5:
         st.caption(f"⚠️ *Con {n_curr} activos, el peso máx se auto-ajustará para permitir sumar 100%.*")
 
-    bounds = (min_weight_pct if allow_short else max(0.0, min_weight_pct), max_weight_pct)
+    bounds = (general_lo, general_hi)
 
     # --- CASH-specific weight constraints (ALWAYS VISIBLE) ---
     st.markdown("#### 💵 Restricción de Liquidez / CASH")
@@ -686,8 +766,6 @@ with st.sidebar:
     has_cash_in_portfolio = any(str(t).strip().upper() in cash_symbols_set for t in current_tickers)
 
     # Build per-asset custom bounds
-    general_lo = min_weight_pct if allow_short else max(0.0, min_weight_pct)
-    general_hi = max_weight_pct
     custom_bounds_list = []
     for t in current_tickers:
         if str(t).strip().upper() in cash_symbols_set:
@@ -710,15 +788,15 @@ with col_head_auth:
 st.markdown("### 🎯 Portafolios Predefinidos (1-Click Presets)")
 cols_p = st.columns(5)
 with cols_p[0]:
-    st.button("💼 Clásico 60/40", on_click=_apply_preset, args=("classic_60_40",), use_container_width=True, help="SPY 60%, TLT 40%")
+    st.button("💼 Clásico 60/40", on_click=_apply_preset, args=("classic_60_40",), width="stretch", help="SPY 60%, TLT 40%")
 with cols_p[1]:
-    st.button("🌦️ All-Weather", on_click=_apply_preset, args=("all_weather",), use_container_width=True, help="Ray Dalio: SPY 30%, TLT 40%, IEF 15%, GLD 7.5%, DBC 7.5%")
+    st.button("🌦️ All-Weather", on_click=_apply_preset, args=("all_weather",), width="stretch", help="Ray Dalio: SPY 30%, TLT 40%, IEF 15%, GLD 7.5%, DBC 7.5%")
 with cols_p[2]:
-    st.button("💻 Big Tech", on_click=_apply_preset, args=("big_tech",), use_container_width=True, help="AAPL 20%, MSFT 20%, GOOGL 20%, AMZN 20%, NVDA 20%")
+    st.button("💻 Big Tech", on_click=_apply_preset, args=("big_tech",), width="stretch", help="AAPL 20%, MSFT 20%, GOOGL 20%, AMZN 20%, NVDA 20%")
 with cols_p[3]:
-    st.button("🇦🇷 CEDEARs Argentina", on_click=_apply_preset, args=("cedears_argentina",), use_container_width=True, help="AAPL.BA, MSFT.BA, GOOGL.BA, MELI.BA, SPY.BA, KO.BA")
+    st.button("🇦🇷 CEDEARs Argentina", on_click=_apply_preset, args=("cedears_argentina",), width="stretch", help="AAPL.BA, MSFT.BA, GOOGL.BA, MELI.BA, SPY.BA, KO.BA")
 with cols_p[4]:
-    st.button("₿ Cripto + TradFi", on_click=_apply_preset, args=("crypto_tradfi",), use_container_width=True, help="SPY 50%, QQQ 30%, BTC-USD 15%, ETH-USD 5%")
+    st.button("₿ Cripto + TradFi", on_click=_apply_preset, args=("crypto_tradfi",), width="stretch", help="SPY 50%, QQQ 30%, BTC-USD 15%, ETH-USD 5%")
 
 # ===========================================================================
 # 4.5. Custom Portfolio Persistence Manager (Save, Load, Edit, Delete)
@@ -736,7 +814,7 @@ with st.expander(f"💾 Mis Portafolios Guardados{user_badge_title}", expanded=F
         st.markdown("##### 💾 Guardar Composición Actual")
         save_p_name = st.text_input("Nombre del Portafolio", placeholder="Ej. Mi Cartera Agresiva", key="save_p_name_input")
         save_p_desc = st.text_input("Descripción (Opcional)", placeholder="Ej. 60% Tech + 40% Cripto", key="save_p_desc_input")
-        if st.button("💾 Guardar Portafolio", use_container_width=True, key="btn_save_custom_portfolio"):
+        if st.button("💾 Guardar Portafolio", width="stretch", key="btn_save_custom_portfolio"):
             if save_p_name.strip():
                 save_custom_portfolio(
                     name=save_p_name,
@@ -764,11 +842,11 @@ with st.expander(f"💾 Mis Portafolios Guardados{user_badge_title}", expanded=F
             
             c_btn_load, c_btn_overwrite, c_btn_del = st.columns(3)
             with c_btn_load:
-                if st.button("📥 Cargar", use_container_width=True, key="btn_load_saved_portfolio", help="Carga este portafolio en la matriz principal"):
+                if st.button("📥 Cargar", width="stretch", key="btn_load_saved_portfolio", help="Carga este portafolio en la matriz principal"):
                     _load_saved_portfolio_to_matrix(selected_saved_id)
                     st.rerun()
             with c_btn_overwrite:
-                if st.button("✏️ Sobrescribir", use_container_width=True, key="btn_overwrite_saved_portfolio", help="Actualiza este portafolio con la matriz actual"):
+                if st.button("✏️ Sobrescribir", width="stretch", key="btn_overwrite_saved_portfolio", help="Actualiza este portafolio con la matriz actual"):
                     save_custom_portfolio(
                         name=p_selected["name"],
                         tickers=st.session_state["tickers"],
@@ -780,7 +858,7 @@ with st.expander(f"💾 Mis Portafolios Guardados{user_badge_title}", expanded=F
                     st.success(f"¡Portafolio '{p_selected['name']}' actualizado!")
                     st.rerun()
             with c_btn_del:
-                if st.button("🗑️ Eliminar", use_container_width=True, key="btn_del_saved_portfolio", help="Elimina este portafolio guardado"):
+                if st.button("🗑️ Eliminar", width="stretch", key="btn_del_saved_portfolio", help="Elimina este portafolio guardado"):
                     delete_custom_portfolio(selected_saved_id, user_id=active_uid)
                     st.success("Portafolio eliminado.")
                     st.rerun()
@@ -797,16 +875,26 @@ with st.expander(f"💾 Mis Portafolios Guardados{user_badge_title}", expanded=F
             data=json_backup_str,
             file_name="mis_portafolios_frontera.json",
             mime="application/json",
-            use_container_width=True,
+            width="stretch",
             key="btn_download_portfolios_json",
         )
     with c_imp_json:
         uploaded_json = st.file_uploader("📥 Importar Backup JSON", type=["json"], key="import_p_json_uploader")
-        if uploaded_json is not None:
+        if uploaded_json is None:
+            st.session_state.pop("last_imported_json_sig", None)
+        else:
             try:
-                imported_count = import_portfolios_json(uploaded_json.read().decode("utf-8"), user_id=active_uid)
-                st.success(f"¡{imported_count} portafolios importados!")
-                st.rerun()
+                json_raw = uploaded_json.read()
+                json_bytes = json_raw.encode("utf-8") if isinstance(json_raw, str) else bytes(json_raw)
+                json_sig = (uploaded_json.name, hashlib.sha256(json_bytes).hexdigest())
+                if st.session_state.get("last_imported_json_sig") != json_sig:
+                    imported_count = import_portfolios_json(json_bytes.decode("utf-8"), user_id=active_uid)
+                    st.session_state["last_imported_json_sig"] = json_sig
+                    st.session_state["last_imported_json_count"] = imported_count
+                    st.rerun()
+                else:
+                    last_cnt = st.session_state.get("last_imported_json_count", 0)
+                    st.success(f"¡{last_cnt} portafolios importados!")
             except Exception as e:
                 st.error(f"Error importando archivo JSON: {e}")
 
@@ -845,11 +933,11 @@ with st.expander("📊 Importar Tenencias desde Excel / CSV de Broker (Balanz, P
             st.markdown(f"<div style='font-size: 13px; color: #A0AEC0; margin-bottom: 8px;'>Desglose por tipo: {breakdown_text}</div>", unsafe_allow_html=True)
             
             # Preview table
-            st.dataframe(report.table_df, use_container_width=True, hide_index=True)
+            st.dataframe(report.table_df, width="stretch", hide_index=True)
             
             col_apply_brk, col_save_brk = st.columns([1.5, 2.0])
             with col_apply_brk:
-                if st.button("🚀 Cargar Cartera en el Optimizador", use_container_width=True, key="btn_apply_broker_portfolio"):
+                if st.button("🚀 Cargar Cartera en el Optimizador", width="stretch", key="btn_apply_broker_portfolio"):
                     n_b = len(report.tickers)
                     st.session_state["num_assets"] = n_b
                     st.session_state["num_assets_selector"] = n_b
@@ -866,7 +954,7 @@ with st.expander("📊 Importar Tenencias desde Excel / CSV de Broker (Balanz, P
             with col_save_brk:
                 today_str = datetime.date.today().strftime('%d/%m/%Y')
                 broker_save_name = st.text_input("Nombre para guardar en 'Mis Portafolios'", value=f"Cartera Broker {today_str}", key="broker_save_name_input")
-                if st.button("💾 Guardar Directamente como Portafolio", use_container_width=True, key="btn_save_direct_broker"):
+                if st.button("💾 Guardar Directamente como Portafolio", width="stretch", key="btn_save_direct_broker"):
                     save_custom_portfolio(
                         name=broker_save_name,
                         tickers=report.tickers,
@@ -892,14 +980,16 @@ st.caption("1. Elige la **cantidad de papeles**. 2. Escribe los tickers y sus po
 col_num, col_dates, col_refresh = st.columns([1.2, 2.0, 1.0])
 with col_num:
     curr_matrix_len = len(st.session_state.get("portfolio_matrix_df", []))
+    min_assets_bound = 1 if curr_matrix_len == 1 else 2
+    max_assets_bound = max(50, curr_matrix_len)
     if curr_matrix_len > 0 and st.session_state.get("num_assets_selector") != curr_matrix_len:
         st.session_state["num_assets"] = curr_matrix_len
         st.session_state["num_assets_selector"] = curr_matrix_len
 
     num_assets_val = st.number_input(
         "🔢 Cantidad de Papeles",
-        min_value=2,
-        max_value=30,
+        min_value=min_assets_bound,
+        max_value=max_assets_bound,
         step=1,
         key="num_assets_selector",
         on_change=_on_change_num_assets,
@@ -917,7 +1007,7 @@ with col_dates:
 
 with col_refresh:
     st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-    btn_fetch = st.button("🔄 Descargar / Actualizar", use_container_width=True, help="Descarga los datos históricos de todos los tickers en la matriz.")
+    btn_fetch = st.button("🔄 Descargar / Actualizar", width="stretch", help="Descarga los datos históricos de todos los tickers en la matriz.")
 
 # Render Editable Matrix with Trash Can Button Column
 matrix_input_df = st.session_state["portfolio_matrix_df"][["Ticker", "Ponderación (%)"]].copy()
@@ -935,8 +1025,8 @@ edited_matrix_df = st.data_editor(
         "Ponderación (%)": st.column_config.NumberColumn(
             "Ponderación (%)",
             help="Porcentaje de asignación en la cartera",
-            min_value=0.0,
-            max_value=100.0,
+            min_value=-100.0 if allow_short else 0.0,
+            max_value=200.0 if allow_short else 100.0,
             step=0.5,
             format="%.2f%%",
         ),
@@ -951,21 +1041,36 @@ edited_matrix_df = st.data_editor(
         ),
     },
     num_rows="fixed",
-    use_container_width=True,
+    width="stretch",
     hide_index=True,
     key=editor_key,
 )
 
-# Extract synchronized tickers and weights from matrix
-raw_tickers = [str(t).strip().upper() for t in edited_matrix_df["Ticker"] if str(t).strip()]
-st.session_state["tickers"] = raw_tickers if raw_tickers else ["SPY", "TLT"]
-st.session_state["weights"] = {
-    str(r["Ticker"]).strip().upper(): float(r["Ponderación (%)"]) / 100.0
-    for _, r in edited_matrix_df.iterrows()
-    if str(r["Ticker"]).strip()
-}
+# Extract synchronized tickers and weights from matrix (deduplicating repeated tickers by summing weights)
+raw_tickers_list = [str(t).strip().upper() for t in edited_matrix_df["Ticker"] if str(t).strip()]
+dedup_tickers: List[str] = []
+duplicate_tickers: List[str] = []
+aggregated_weights: Dict[str, float] = {}
+for _, r in edited_matrix_df.iterrows():
+    tk = str(r["Ticker"]).strip().upper()
+    if not tk:
+        continue
+    w_frac = float(r["Ponderación (%)"]) / 100.0
+    if tk in aggregated_weights:
+        aggregated_weights[tk] += w_frac
+        if tk not in duplicate_tickers:
+            duplicate_tickers.append(tk)
+    else:
+        aggregated_weights[tk] = w_frac
+        dedup_tickers.append(tk)
+
+st.session_state["tickers"] = dedup_tickers if dedup_tickers else ["SPY", "TLT"]
+st.session_state["weights"] = aggregated_weights if aggregated_weights else {"SPY": 0.5, "TLT": 0.5}
 st.session_state["portfolio_matrix_df"] = edited_matrix_df[["Ticker", "Ponderación (%)"]].copy()
 st.session_state["num_assets"] = len(edited_matrix_df)
+
+if duplicate_tickers:
+    st.warning(f"⚠️ Tickers duplicados detectados en la matriz ({duplicate_tickers}); sus ponderaciones se consolidaron automáticamente para el análisis.")
 
 current_sum_pct = sum([float(r["Ponderación (%)"]) for _, r in edited_matrix_df.iterrows()])
 is_sum_valid = abs(current_sum_pct - 100.0) < 0.05
@@ -979,16 +1084,16 @@ with col_badge:
         st.markdown(f"<div class='badge-warning'>⚠️ Suma de Pesos: {current_sum_pct:.2f}% (Normalizar requerida)</div>", unsafe_allow_html=True)
 
 with col_btn_norm:
-    st.button("⚖️ Normalizar a 100%", on_click=_normalize_current_weights, use_container_width=True)
+    st.button("⚖️ Normalizar a 100%", on_click=_normalize_current_weights, width="stretch")
 
 with col_btn_eq:
-    st.button("➗ Equiponderar (1/N)", on_click=_apply_equal_weights, use_container_width=True)
+    st.button("➗ Equiponderar (1/N)", on_click=_apply_equal_weights, width="stretch")
 
 with col_btn_ms:
-    st.button("💎 Aplicar Máx Sharpe", on_click=_apply_optimal_weights_by_type, args=("max_sharpe",), use_container_width=True)
+    st.button("💎 Aplicar Máx Sharpe", on_click=_apply_optimal_weights_by_type, args=("max_sharpe",), width="stretch")
 
 with col_btn_gmv:
-    st.button("🛡️ Aplicar GMV (Mín Riesgo)", on_click=_apply_optimal_weights_by_type, args=("gmv",), use_container_width=True)
+    st.button("🛡️ Aplicar GMV (Mín Riesgo)", on_click=_apply_optimal_weights_by_type, args=("gmv",), width="stretch")
 
 st.markdown("---")
 
@@ -998,6 +1103,9 @@ st.markdown("---")
 # ===========================================================================
 
 if data_source == "Yahoo Finance (En Vivo)":
+    if start_date >= end_date:
+        st.warning("⚠️ La Fecha Inicio debe ser estrictamente anterior a la Fecha Fin. Ajusta el rango temporal.")
+        st.stop()
     try:
         with st.spinner("Descargando precios históricos ajustados de la matriz..."):
             all_req_fetch = list(dict.fromkeys(st.session_state["tickers"] + [benchmark_symbol]))
@@ -1015,10 +1123,22 @@ if data_source == "Yahoo Finance (En Vivo)":
         n = len(all_req_fetch)
         base_p = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.015, size=(len(dates), n)), axis=0))
         clean_prices_df = pd.DataFrame(base_p, index=dates, columns=all_req_fetch)
+        t_steps_fb = np.arange(len(dates), dtype=np.float64)
+        rf_fb = float(st.session_state.get("rf_rate", 0.04))
+        for col in all_req_fetch:
+            if str(col).strip().upper() in cash_symbols_set:
+                clean_prices_df[col] = 100.0 * np.exp((rf_fb / 252.0) * t_steps_fb)
         daily_returns_df = clean_prices_df.pct_change().dropna()
 
 if daily_returns_df is None or clean_prices_df is None or daily_returns_df.empty:
     st.info("👋 Por favor verifique los tickers en la matriz y presione 'Descargar / Actualizar Datos'.")
+    st.stop()
+
+if len(daily_returns_df) < 5:
+    st.warning(
+        f"⚠️ El rango seleccionado solo contiene {len(daily_returns_df)} observación(es) diaria(s) de retornos. "
+        "Selecciona un período más amplio (al menos 10 días hábiles) para estimar covarianzas y simulaciones."
+    )
     st.stop()
 
 # Extract benchmark series for Beta & Jensen Alpha calculations
@@ -1046,10 +1166,17 @@ if missing_tickers:
 asset_betas = calculate_asset_betas(port_daily_returns_df, benchmark_returns_series)
 
 # 1. Statistical Modeling
+bm_for_capm = (
+    benchmark_returns_series
+    if len(benchmark_returns_series) > 1
+    and float(np.var(benchmark_returns_series.values, ddof=1)) >= 1e-14
+    else None
+)
 mu_series = calculate_expected_returns(
     returns=port_daily_returns_df,
     method=return_estimator,
     rf=st.session_state["rf_rate"],
+    benchmark_returns=bm_for_capm,
 )
 cov_df, cov_meta = estimate_covariance_matrix(
     returns=port_daily_returns_df,
@@ -1073,8 +1200,6 @@ for t in st.session_state["tickers"]:
 # Build per-asset bounds respecting CASH-specific constraints if CASH is present in active_tickers
 active_custom_bounds = None
 if any(str(t).strip().upper() in cash_symbols_set for t in active_tickers):
-    general_lo = min_weight_pct if allow_short else max(0.0, min_weight_pct)
-    general_hi = max_weight_pct
     active_custom_bounds = []
     for t in active_tickers:
         if str(t).strip().upper() in cash_symbols_set:
@@ -1100,6 +1225,12 @@ gmv_res = optimize_global_minimum_variance(
 # Store optimal weights in session state for instant fast-action application
 st.session_state["opt_weights_max_sharpe"] = ms_res.weights
 st.session_state["opt_weights_gmv"] = gmv_res.weights
+st.session_state["opt_weights_max_sharpe_map"] = {
+    t: float(ms_res.weights[i]) for i, t in enumerate(active_tickers)
+}
+st.session_state["opt_weights_gmv_map"] = {
+    t: float(gmv_res.weights[i]) for i, t in enumerate(active_tickers)
+}
 
 # 3. Continuous Efficient Frontier Curve Sweep
 frontier_res = compute_efficient_frontier(
@@ -1252,7 +1383,7 @@ with tabs[0]:
         individual_assets=ind_assets,
         rf=rf_val,
     )
-    st.plotly_chart(fig_frontier, use_container_width=True)
+    st.plotly_chart(fig_frontier, width="stretch")
 
 
 # ---------------------------------------------------------------------------
@@ -1267,7 +1398,7 @@ with tabs[1]:
             weights={t: float(user_w_norm[i]) for i, t in enumerate(st.session_state["tickers"])},
             title="Ponderaciones Cartera Usuario",
         )
-        st.plotly_chart(fig_donut, use_container_width=True)
+        st.plotly_chart(fig_donut, width="stretch")
 
     with col_bar:
         comp_weights = {
@@ -1277,7 +1408,7 @@ with tabs[1]:
             "1/N (Equip.)": {t: float(eq_w_vec[i]) for i, t in enumerate(st.session_state["tickers"])},
         }
         fig_bar = plot_allocation_comparison(weights_dict=comp_weights)
-        st.plotly_chart(fig_bar, use_container_width=True)
+        st.plotly_chart(fig_bar, width="stretch")
 
     # Allocation breakdown table
     df_alloc_table = pd.DataFrame(
@@ -1291,7 +1422,7 @@ with tabs[1]:
             "Equiponderada (1/N)": [f"{w:.2%}" for w in eq_w_vec],
         }
     )
-    st.dataframe(df_alloc_table, use_container_width=True, hide_index=True)
+    st.dataframe(df_alloc_table, width="stretch", hide_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1424,7 +1555,7 @@ with tabs[2]:
         metadata=portfolio_metadata,
         title=f"Mapa Jerárquico de Diversificación — {port_label} (Clase → País → Sector → Ticker)",
     )
-    st.plotly_chart(fig_treemap, use_container_width=True)
+    st.plotly_chart(fig_treemap, width="stretch")
 
     # 4. Four Donut Breakdown Charts (2x2 Grid)
     st.markdown("#### 🍩 Desglose Multidimensional de la Cartera")
@@ -1436,18 +1567,18 @@ with tabs[2]:
     col_d1, col_d2 = st.columns(2)
     with col_d1:
         fig_d_sec = plot_dimension_donut(sec_weights, title="Distribución por Sector Económico")
-        st.plotly_chart(fig_d_sec, use_container_width=True)
+        st.plotly_chart(fig_d_sec, width="stretch")
     with col_d2:
         fig_d_geo = plot_dimension_donut(country_weights, title="Distribución por País / Geografía")
-        st.plotly_chart(fig_d_geo, use_container_width=True)
+        st.plotly_chart(fig_d_geo, width="stretch")
 
     col_d3, col_d4 = st.columns(2)
     with col_d3:
         fig_d_cls = plot_dimension_donut(class_weights, title="Distribución por Clase de Activo")
-        st.plotly_chart(fig_d_cls, use_container_width=True)
+        st.plotly_chart(fig_d_cls, width="stretch")
     with col_d4:
         fig_d_cap = plot_dimension_donut(cap_weights, title="Distribución por Capitalización de Mercado")
-        st.plotly_chart(fig_d_cap, use_container_width=True)
+        st.plotly_chart(fig_d_cap, width="stretch")
 
     # 5. Granular Classification Table
     st.markdown("#### 📋 Matriz Detallada de Clasificación por Activo")
@@ -1470,7 +1601,7 @@ with tabs[2]:
             "Market Cap": m_cap_str,
         })
     df_div_details = pd.DataFrame(table_rows)
-    st.dataframe(df_div_details, use_container_width=True, hide_index=True)
+    st.dataframe(df_div_details, width="stretch", hide_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1596,7 +1727,7 @@ with tabs[3]:
             {"Métrica": k, **v} for k, v in metrics_summary_dict.items()
         ]
     )
-    st.dataframe(df_metrics_display, use_container_width=True, hide_index=True)
+    st.dataframe(df_metrics_display, width="stretch", hide_index=True)
 
     st.markdown("---")
     st.markdown("### 📥 Centro de Exportación de Resultados")
@@ -1648,11 +1779,11 @@ with tabs[3]:
         ),
         "modelo_covarianza": str(cov_estimator.value if hasattr(cov_estimator, "value") else cov_estimator),
         "modelo_covarianza_desc": (
-            "Shrinkage Ledoit-Wolf hacia Target de Correlación Constante"
-            if any(k in str(cov_estimator).lower() for k in ("cc", "shrinkage", "ledoit"))
+            "Shrinkage Ledoit-Wolf hacia Diagonal"
+            if "diag" in str(cov_estimator).lower()
             else (
-                "Shrinkage Ledoit-Wolf hacia Diagonal"
-                if "diag" in str(cov_estimator).lower()
+                "Shrinkage Ledoit-Wolf hacia Target de Correlación Constante"
+                if any(k in str(cov_estimator).lower() for k in ("cc", "shrinkage", "ledoit"))
                 else (
                     "Covarianza Muestral Clásica"
                     if "sample" in str(cov_estimator).lower()
@@ -1665,8 +1796,8 @@ with tabs[3]:
         "autovalor_minimo": min_eig_val,
         "reparacion_higham_psd": bool(was_repaired),
         "tipo_posiciones": "Solo Posiciones Largas (Long-Only, w_i >= 0)" if not allow_short else "Ventas en Corto Permitidas (Short-Selling)",
-        "peso_min_activo": float(min_weight_pct),
-        "peso_max_activo": float(max_weight_pct),
+        "peso_min_activo": float(general_lo),
+        "peso_max_activo": float(general_hi),
         "peso_min_cash": float(cash_min_pct) if "cash_min_pct" in locals() else 0.05,
         "peso_max_cash": float(cash_max_pct) if "cash_max_pct" in locals() else 0.40,
     }
@@ -1795,14 +1926,14 @@ with tabs[3]:
         ]),
     }
 
-    # Historical wealth & drawdown series
+    # Historical wealth & drawdown series ($10,000 USD base across all series)
     benchmark_wealth = 10000.0 * (1.0 + benchmark_returns_series).cumprod()
     eq_wealth = 10000.0 * (1.0 + pd.Series(port_daily_returns_df.values @ eq_w_vec, index=port_daily_returns_df.index)).cumprod()
     export_wealth_df = pd.DataFrame({
         "Fecha": port_daily_returns_df.index,
-        "Cartera Usuario ($)": metrics_user.cumulative_wealth.values,
-        "Máximo Sharpe ($)": metrics_ms.cumulative_wealth.values,
-        "Mínima Varianza GMV ($)": metrics_gmv.cumulative_wealth.values,
+        "Cartera Usuario ($)": 10000.0 * metrics_user.cumulative_wealth.values,
+        "Máximo Sharpe ($)": 10000.0 * metrics_ms.cumulative_wealth.values,
+        "Mínima Varianza GMV ($)": 10000.0 * metrics_gmv.cumulative_wealth.values,
         "Equiponderada 1/N ($)": eq_wealth.values,
         f"Benchmark {benchmark_symbol} ($)": benchmark_wealth.values,
     })
@@ -1827,7 +1958,7 @@ with tabs[3]:
         years=3,
         num_simulations=2000,
         model="gbm",
-        historical_returns=daily_returns_df.values,
+        historical_returns=port_daily_returns_df.values,
         seed=42,
     )
     p5_exp = float(traj_exp.percentile_5[-1])
@@ -1890,7 +2021,7 @@ with tabs[3]:
             data=csv_metrics,
             file_name=f"resumen_metricas_{datetime.date.today().strftime('%Y%m%d')}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
         )
     with exp_col2:
         st.download_button(
@@ -1898,7 +2029,7 @@ with tabs[3]:
             data=csv_weights,
             file_name=f"ponderaciones_optimas_{datetime.date.today().strftime('%Y%m%d')}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
         )
     with exp_col3:
         st.download_button(
@@ -1906,7 +2037,7 @@ with tabs[3]:
             data=csv_corr,
             file_name=f"matriz_correlacion_{datetime.date.today().strftime('%Y%m%d')}.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
         )
     with exp_col4:
         st.download_button(
@@ -1914,7 +2045,7 @@ with tabs[3]:
             data=excel_bytes,
             file_name=f"optimizacion_frontera_eficiente_{datetime.date.today().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            use_container_width=True,
+            width="stretch",
         )
 
 
@@ -1935,7 +2066,7 @@ with tabs[4]:
         k: pd.Series(v, index=port_daily_returns_df.index) for k, v in ret_dict_backtest.items()
     }
     fig_backtest = plot_historical_backtest(returns_dict=ret_series_dict, initial_capital=10000.0)
-    st.plotly_chart(fig_backtest, use_container_width=True)
+    st.plotly_chart(fig_backtest, width="stretch")
 
     # Drawdown Metrics Table
     st.markdown("#### 📉 Resumen de Drawdown Histórico")
@@ -1961,10 +2092,8 @@ with tabs[4]:
                 str(metrics_eq.valley_date)[:10],
             ],
             "Días Recuperación": [
-                metrics_user.recovery_days or "En recuperación",
-                metrics_ms.recovery_days or "En recuperación",
-                metrics_gmv.recovery_days or "En recuperación",
-                metrics_eq.recovery_days or "En recuperación",
+                f"{m.recovery_days} días" if m.recovery_days is not None else "En recuperación"
+                for m in (metrics_user, metrics_ms, metrics_gmv, metrics_eq)
             ],
             "Ratio de Calmar": [
                 f"{metrics_user.calmar_ratio:.3f}",
@@ -1974,7 +2103,7 @@ with tabs[4]:
             ],
         }
     )
-    st.dataframe(dd_summary, use_container_width=True, hide_index=True)
+    st.dataframe(dd_summary, width="stretch", hide_index=True)
 
 
 # ---------------------------------------------------------------------------
@@ -2003,7 +2132,7 @@ with tabs[5]:
             years=horizon_years,
             num_simulations=num_sims,
             model=mc_model,
-            historical_returns=daily_returns_df.values,
+            historical_returns=port_daily_returns_df.values,
             seed=42,
         )
 
@@ -2012,7 +2141,7 @@ with tabs[5]:
         user_label="Cartera Usuario",
         initial_wealth=10000.0,
     )
-    st.plotly_chart(fig_cones, use_container_width=True)
+    st.plotly_chart(fig_cones, width="stretch")
 
     # Future wealth scenarios
     st.markdown("#### 🎯 Escenarios de Capital Final Proyectado ($10,000 USD Inicial)")
@@ -2037,11 +2166,11 @@ with tabs[6]:
 
     with col_corr:
         fig_corr = plot_correlation_heatmap(corr_df)
-        st.plotly_chart(fig_corr, use_container_width=True)
+        st.plotly_chart(fig_corr, width="stretch")
 
     with col_cov:
         fig_cov = plot_covariance_heatmap(psd_cov_df)
-        st.plotly_chart(fig_cov, use_container_width=True)
+        st.plotly_chart(fig_cov, width="stretch")
 
     # Diagnostics Box
     st.markdown("#### 🔬 Diagnósticos Numéricos y Estabilidad")
@@ -2152,8 +2281,9 @@ with tabs[7]:
 
         for k in selected_portfolio_keys:
             p_info = all_compare_options[k]
-            p_name = p_info["name"]
-            p_tickers = p_info["tickers"]
+            base_p_name = p_info["name"]
+            p_name = base_p_name if base_p_name not in compare_metrics_dict else k
+            p_tickers = list(dict.fromkeys(str(t).strip().upper() for t in p_info["tickers"] if str(t).strip()))
             p_w_raw = p_info["weights"]
 
             # Filter to tickers that exist in comp_daily_returns_df
@@ -2170,12 +2300,16 @@ with tabs[7]:
             compare_weights_dict[p_name] = {t: float(norm_w_sub[i]) for i, t in enumerate(active_p_tickers)}
 
             sub_cov = comp_daily_returns_df[active_p_tickers].cov().values * 252.0
-            sub_mu = comp_daily_returns_df[active_p_tickers].mean().values * 252.0
+            sub_mu_series = calculate_expected_returns(
+                returns=comp_daily_returns_df[active_p_tickers],
+                method="arithmetic",
+                rf=rf_val,
+            )
 
             m = compute_portfolio_risk_metrics(
                 weights=norm_w_sub,
                 daily_returns=comp_daily_returns_df[active_p_tickers],
-                expected_returns=pd.Series(sub_mu, index=active_p_tickers),
+                expected_returns=sub_mu_series,
                 cov_matrix=pd.DataFrame(sub_cov, index=active_p_tickers, columns=active_p_tickers),
                 rf=rf_val,
                 benchmark_returns=benchmark_returns_series,
@@ -2188,36 +2322,39 @@ with tabs[7]:
                 "sharpe": m.sharpe_ratio,
             }
 
-        # 1. Side-by-side KPI Comparison Table
-        st.markdown("#### 📊 Tabla Comparativa de Indicadores Clave")
-        comp_table_data = []
-        for p_name, m in compare_metrics_dict.items():
-            comp_table_data.append({
-                "Portafolio": p_name,
-                "Retorno Anual": f"{m.annualized_return:.2%}",
-                "Volatilidad": f"{m.annualized_volatility:.2%}",
-                "Ratio Sharpe": f"{m.sharpe_ratio:.3f}",
-                f"Beta (β vs {benchmark_symbol})": f"{m.beta:.2f}" if m.beta is not None else "N/A",
-                "Alfa Jensen (α)": f"{m.alpha_jensen:.2%}" if m.alpha_jensen is not None else "N/A",
-                "Ratio Sortino": f"{m.sortino_ratio:.3f}",
-                "Ratio Calmar": f"{m.calmar_ratio:.3f}",
-                "Máx Drawdown": f"{m.max_drawdown:.2%}",
-                "VaR 95% (Histórico)": f"{m.var_95_hist:.2%}",
-                "CVaR 95% (Histórico)": f"{m.cvar_95_hist:.2%}",
-            })
-        st.dataframe(pd.DataFrame(comp_table_data), use_container_width=True, hide_index=True)
+        if not compare_metrics_dict:
+            st.warning("⚠️ Ninguno de los portafolios seleccionados cuenta con activos disponibles en la fuente de datos actual.")
+        else:
+            # 1. Side-by-side KPI Comparison Table
+            st.markdown("#### 📊 Tabla Comparativa de Indicadores Clave")
+            comp_table_data = []
+            for p_name, m in compare_metrics_dict.items():
+                comp_table_data.append({
+                    "Portafolio": p_name,
+                    "Retorno Anual": f"{m.annualized_return:.2%}",
+                    "Volatilidad": f"{m.annualized_volatility:.2%}",
+                    "Ratio Sharpe": f"{m.sharpe_ratio:.3f}",
+                    f"Beta (β vs {benchmark_symbol})": f"{m.beta:.2f}" if m.beta is not None else "N/A",
+                    "Alfa Jensen (α)": f"{m.alpha_jensen:.2%}" if m.alpha_jensen is not None else "N/A",
+                    "Ratio Sortino": f"{m.sortino_ratio:.3f}",
+                    "Ratio Calmar": f"{m.calmar_ratio:.3f}",
+                    "Máx Drawdown": f"{m.max_drawdown:.2%}",
+                    "VaR 95% (Histórico)": f"{m.var_95_hist:.2%}",
+                    "CVaR 95% (Histórico)": f"{m.cvar_95_hist:.2%}",
+                })
+            st.dataframe(pd.DataFrame(comp_table_data), width="stretch", hide_index=True)
 
-        # 2. Charts: Backtest and Scatter
-        col_c_chart1, col_c_chart2 = st.columns([1.2, 1.0])
-        with col_c_chart1:
-            fig_comp_backtest = plot_historical_backtest(returns_dict=compare_returns_dict, initial_capital=10000.0)
-            st.plotly_chart(fig_comp_backtest, use_container_width=True)
+            # 2. Charts: Backtest and Scatter
+            col_c_chart1, col_c_chart2 = st.columns([1.2, 1.0])
+            with col_c_chart1:
+                fig_comp_backtest = plot_historical_backtest(returns_dict=compare_returns_dict, initial_capital=10000.0)
+                st.plotly_chart(fig_comp_backtest, width="stretch")
 
-        with col_c_chart2:
-            fig_comp_scatter = plot_portfolio_comparison_scatter(compare_scatter_data, rf=rf_val)
-            st.plotly_chart(fig_comp_scatter, use_container_width=True)
+            with col_c_chart2:
+                fig_comp_scatter = plot_portfolio_comparison_scatter(compare_scatter_data, rf=rf_val)
+                st.plotly_chart(fig_comp_scatter, width="stretch")
 
-        # 3. Asset Allocation Grouped Bar Comparison
-        st.markdown("#### 🍩 Comparativa de Asignación de Activos entre Portafolios")
-        fig_comp_alloc = plot_allocation_comparison(weights_dict=compare_weights_dict)
-        st.plotly_chart(fig_comp_alloc, use_container_width=True)
+            # 3. Asset Allocation Grouped Bar Comparison
+            st.markdown("#### 🍩 Comparativa de Asignación de Activos entre Portafolios")
+            fig_comp_alloc = plot_allocation_comparison(weights_dict=compare_weights_dict)
+            st.plotly_chart(fig_comp_alloc, width="stretch")

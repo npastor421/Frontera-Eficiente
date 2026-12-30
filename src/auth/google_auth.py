@@ -214,7 +214,7 @@ def render_user_auth_sidebar() -> None:
             unsafe_allow_html=True,
         )
 
-        if st.sidebar.button("🚪 Cerrar Sesión", use_container_width=True, key="btn_logout_google"):
+        if st.sidebar.button("🚪 Cerrar Sesión", width="stretch", key="btn_logout_google"):
             logout_user()
     else:
         # Guest Mode / Login CTA
@@ -242,7 +242,7 @@ def render_user_auth_sidebar() -> None:
             with st.sidebar.expander("🛠️ Simular Usuario (Demo)", expanded=False):
                 demo_email = st.text_input("Correo Demo", value="amigo@gmail.com", key="demo_email_input")
                 demo_name = st.text_input("Nombre Demo", value="Amigo Inversionista", key="demo_name_input")
-                if st.button("Simular Login", use_container_width=True, key="btn_demo_login"):
+                if st.button("Simular Login", width="stretch", key="btn_demo_login"):
                     st.session_state["user"] = {
                         "id": "demo_123",
                         "email": demo_email.strip(),
@@ -268,7 +268,7 @@ def render_user_auth_topbar() -> None:
         picture = user.get("picture", "")
         email = user.get("email", "")
 
-        with st.popover(f"👤 {first_name}", use_container_width=True):
+        with st.popover(f"👤 {first_name}", width="stretch"):
             if picture:
                 st.markdown(
                     f"<div style='text-align: center; margin-bottom: 8px;'><img src='{picture}' style='width: 48px; height: 48px; border-radius: 50%; border: 2px solid #00FF66;' /></div>",
@@ -278,7 +278,7 @@ def render_user_auth_topbar() -> None:
             st.caption(email)
             st.markdown("<span style='font-size: 11px; color: #00FF66;'>● Conectado (Portafolios Privados)</span>", unsafe_allow_html=True)
             st.markdown("---")
-            if st.button("🚪 Cerrar Sesión", use_container_width=True, key="topbar_logout_btn"):
+            if st.button("🚪 Cerrar Sesión", width="stretch", key="topbar_logout_btn"):
                 logout_user()
     else:
         if oauth_ready:
@@ -302,11 +302,11 @@ def render_user_auth_topbar() -> None:
                 unsafe_allow_html=True,
             )
         else:
-            with st.popover("👤 Invitado", use_container_width=True):
+            with st.popover("👤 Invitado", width="stretch"):
                 st.caption("Modo local: Portafolios guardados en este navegador.")
                 demo_email = st.text_input("Correo Demo", value="amigo@gmail.com", key="top_demo_email")
                 demo_name = st.text_input("Nombre Demo", value="Inversionista", key="top_demo_name")
-                if st.button("Simular Login", use_container_width=True, key="top_btn_demo_login"):
+                if st.button("Simular Login", width="stretch", key="top_btn_demo_login"):
                     st.session_state["user"] = {
                         "id": "demo_123",
                         "email": demo_email.strip(),

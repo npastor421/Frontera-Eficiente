@@ -188,10 +188,16 @@ def fetch_asset_data(
             n_obs = len(prices)
         t_steps = np.arange(n_obs, dtype=np.float64)
         for c in cash_tickers:
-            prices[c] = 100.0 * np.exp((0.04 / 252.0) * t_steps)
+            prices[c.upper()] = 100.0 * np.exp((0.04 / 252.0) * t_steps)
 
-    # Reorder columns to preserve input order
-    available_ordered = [t for t in valid_tickers if t in prices.columns]
+    # Reorder columns to preserve input order (case-insensitive matching against uppercased columns)
+    available_ordered: list[str] = []
+    seen_ordered: set[str] = set()
+    for t in valid_tickers:
+        t_upper = t.upper()
+        if t_upper in prices.columns and t_upper not in seen_ordered:
+            seen_ordered.add(t_upper)
+            available_ordered.append(t_upper)
     prices = prices[available_ordered]
 
     prices = prices.dropna(how="all", axis=1)
@@ -250,6 +256,7 @@ def parse_manual_data(
     date_col: Optional[str] = None,
     decimal: Optional[str] = None,
     delimiter: Optional[str] = None,
+    filename: Optional[str] = None,
 ) -> pd.DataFrame:
     """
     Parses manually uploaded or provided market data files (CSV, TSV, TXT, XLSX, XLS).
@@ -272,6 +279,8 @@ def parse_manual_data(
         Decimal separator (e.g. '.' or ','). Auto-detected if None.
     delimiter : Optional[str], default None
         CSV delimiter character. Auto-detected if None.
+    filename : Optional[str], default None
+        Optional source filename used for format/extension detection when parsing raw bytes.
 
     Returns
     -------
@@ -284,7 +293,7 @@ def parse_manual_data(
         If the file cannot be parsed, has no valid date column, or contains no numeric asset series.
     """
     df_raw: pd.DataFrame
-    filename = ""
+    resolved_filename = (filename or "").strip().lower()
 
     # Determine source type
     if isinstance(file_or_path, str):
@@ -297,7 +306,7 @@ def parse_manual_data(
             df_raw = pd.read_csv(io.StringIO(text_data), sep=delim, decimal=decimal or ".")
         else:
             p = Path(file_or_path)
-            filename = p.name.lower()
+            resolved_filename = resolved_filename or p.name.lower()
             if not p.exists():
                 raise ValueError(f"File not found: {file_or_path}")
             if p.is_dir():
@@ -311,7 +320,7 @@ def parse_manual_data(
                 df_raw = pd.read_csv(p, sep=delim, decimal=decimal or ".")
     elif isinstance(file_or_path, Path):
         p = file_or_path
-        filename = p.name.lower()
+        resolved_filename = resolved_filename or p.name.lower()
         if not p.exists():
             raise ValueError(f"File not found: {file_or_path}")
         if p.is_dir():
@@ -325,7 +334,7 @@ def parse_manual_data(
             df_raw = pd.read_csv(p, sep=delim, decimal=decimal or ".")
     elif hasattr(file_or_path, "read"):
         # Streamlit UploadedFile or BytesIO / StringIO
-        filename = getattr(file_or_path, "name", "").lower()
+        resolved_filename = resolved_filename or getattr(file_or_path, "name", "").lower()
         content_bytes = file_or_path.read()
         if hasattr(file_or_path, "seek"):
             file_or_path.seek(0)
@@ -334,14 +343,14 @@ def parse_manual_data(
             text_data = content_bytes
             delim = delimiter or _detect_csv_delimiter(text_data[:2000])
             df_raw = pd.read_csv(io.StringIO(text_data), sep=delim, decimal=decimal or ".")
-        elif filename.endswith((".xlsx", ".xls")) or content_bytes.startswith(b"PK\x03\x04") or content_bytes.startswith(b"\xd0\xcf\x11\xe0"):
+        elif resolved_filename.endswith((".xlsx", ".xls")) or content_bytes.startswith(b"PK\x03\x04") or content_bytes.startswith(b"\xd0\xcf\x11\xe0"):
             df_raw = pd.read_excel(io.BytesIO(content_bytes))
         else:
             text_data = content_bytes.decode("utf-8", errors="replace")
             delim = delimiter or _detect_csv_delimiter(text_data[:2000])
             df_raw = pd.read_csv(io.StringIO(text_data), sep=delim, decimal=decimal or ".")
     elif isinstance(file_or_path, bytes):
-        if filename.endswith((".xlsx", ".xls")) or file_or_path.startswith(b"PK\x03\x04") or file_or_path.startswith(b"\xd0\xcf\x11\xe0"):
+        if resolved_filename.endswith((".xlsx", ".xls")) or file_or_path.startswith(b"PK\x03\x04") or file_or_path.startswith(b"\xd0\xcf\x11\xe0"):
             df_raw = pd.read_excel(io.BytesIO(file_or_path))
         else:
             text_data = file_or_path.decode("utf-8", errors="replace")
@@ -377,7 +386,7 @@ def parse_manual_data(
                 continue
 
             # If column is string/object, attempt datetime parsing
-            if sample_s.dtype == "object" or isinstance(sample_s.iloc[0], str):
+            if pd.api.types.is_string_dtype(sample_s) or sample_s.dtype == "object" or isinstance(sample_s.iloc[0], str):
                 try:
                     parsed_sample = pd.to_datetime(sample_s, format="mixed", errors="coerce")
                     valid_years = parsed_sample.dt.year.between(1950, 2100)
@@ -436,10 +445,15 @@ def parse_manual_data(
             found_val_col = col
 
     if found_ticker_col is not None and found_val_col is not None:
-        # Long format detected -> Pivot
+        # Long format detected -> Pivot (aggfunc="first" handles any duplicate date/ticker rows safely)
         df_working["_clean_val"] = _detect_and_clean_numeric_col(df_working[found_val_col])
         df_working["_clean_date"] = dates
-        pivoted = df_working.pivot(index="_clean_date", columns=found_ticker_col, values="_clean_val")
+        pivoted = df_working.pivot_table(
+            index="_clean_date",
+            columns=found_ticker_col,
+            values="_clean_val",
+            aggfunc="first",
+        )
         result_df = pivoted.copy()
     else:
         # Wide format

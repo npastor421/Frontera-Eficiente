@@ -111,6 +111,9 @@ _METRIC_LABELS_ES = {
     "cvar_95_annual": "CVaR 95% Anual (252 Días Hábiles)",
     "var_95_param": "VaR 95% Paramétrico (1 Día)",
     "cvar_95_param": "CVaR 95% Paramétrico (1 Día)",
+    "benchmark_ticker": "Benchmark de Referencia",
+    "peak_date": "Fecha Pico de Drawdown",
+    "valley_date": "Fecha Valle de Drawdown",
     "recovery_days": "Días de Recuperación de Drawdown",
 }
 
@@ -562,7 +565,10 @@ def _write_diversification_sheet(ws: openpyxl.worksheet.worksheet.Worksheet, div
     # 1. Summary Indicators Table
     summary_df = ddata.get("summary_metrics")
     if summary_df is not None and isinstance(summary_df, pd.DataFrame):
-        row_cursor = _write_section_table(ws, summary_df, "1. INDICADORES MATEMÁTICOS DE DIVERSIFICACIÓN Y CONCENTRACIÓN", row_cursor, styles)
+        row_cursor = _write_section_table(
+            ws, summary_df, "1. INDICADORES MATEMÁTICOS DE DIVERSIFICACIÓN Y CONCENTRACIÓN",
+            row_cursor, styles, is_metrics_sheet=True,
+        )
 
     # 2. Breakdown Dimensions (Sector, Country, Class, Cap)
     for key, title in [
@@ -573,7 +579,7 @@ def _write_diversification_sheet(ws: openpyxl.worksheet.worksheet.Worksheet, div
     ]:
         b_df = ddata.get(key)
         if b_df is not None and isinstance(b_df, pd.DataFrame) and len(b_df) > 0:
-            row_cursor = _write_section_table(ws, b_df, title, row_cursor, styles)
+            row_cursor = _write_section_table(ws, b_df, title, row_cursor, styles, is_weights_table=True)
 
     # 3. Asset Details Matrix
     details_df = ddata.get("asset_classification_table")
@@ -678,7 +684,7 @@ def _write_monte_carlo_sheet(
     # 3. Future Cones Evolution Table
     cones_df = mdata.get("cones_df")
     if cones_df is not None and isinstance(cones_df, pd.DataFrame):
-        row_cursor = _write_section_table(ws, cones_df, "3. EVOLUCIÓN TEMPORAL DE PERCENTILES (CONOS)", row_cursor, styles)
+        row_cursor = _write_section_table(ws, cones_df, "3. EVOLUCIÓN TEMPORAL DE PERCENTILES (CONOS)", row_cursor, styles, is_cones_table=True)
     elif mc_samples_df is not None:
         _write_section_table(ws, mc_samples_df.head(500), "3. MUESTRA DE CARTERAS ALEATORIAS SIMULADAS", row_cursor, styles)
 
@@ -700,7 +706,7 @@ def _write_comparator_sheet(ws: openpyxl.worksheet.worksheet.Worksheet, comparat
 
     comp_weights = comparator_data.get("weights_table")
     if comp_weights is not None and isinstance(comp_weights, pd.DataFrame):
-        _write_section_table(ws, comp_weights, "2. COMPARATIVA DE ASIGNACIÓN DE ACTIVOS (%)", row_cursor, styles)
+        _write_section_table(ws, comp_weights, "2. COMPARATIVA DE ASIGNACIÓN DE ACTIVOS (%)", row_cursor, styles, is_weights_table=True)
 
     _autofit_columns(ws)
 
@@ -715,6 +721,9 @@ def _write_section_table(
     title: str,
     start_row: int,
     styles: Dict[str, Any],
+    is_metrics_sheet: bool = False,
+    is_weights_table: bool = False,
+    is_cones_table: bool = False,
 ) -> int:
     """Write a titled section banner followed by a styled table, returning the next available row."""
     num_cols = max(len(df.columns), 1)
@@ -742,6 +751,9 @@ def _write_section_table(
         zebra_fill_gray=styles["zebra_fill_gray"],
         thin_border=styles["thin_border"],
         regular_font=styles["regular_font"],
+        is_metrics_sheet=is_metrics_sheet,
+        is_weights_table=is_weights_table,
+        is_cones_table=is_cones_table,
         start_row=start_row + 1,
         auto_fit_columns=False,
     )
@@ -762,7 +774,9 @@ def _write_styled_dataframe(
     number_format: Optional[str] = None,
     is_metrics_sheet: bool = False,
     is_weights_sheet: bool = False,
+    is_weights_table: bool = False,
     is_wealth_sheet: bool = False,
+    is_cones_table: bool = False,
     total_fill: Optional[PatternFill] = None,
     bold_font: Optional[Font] = None,
     thick_bottom_border: Optional[Border] = None,
@@ -803,58 +817,82 @@ def _write_styled_dataframe(
                 cell.alignment = Alignment(horizontal="center", vertical="center")
                 continue
 
-            # String column or missing
-            if c_idx == 1 or isinstance(val, str) or pd.isna(val):
+            # String or missing value (preserve numeric values even in Column 1, e.g., Volatility / Step)
+            if isinstance(val, str) or pd.isna(val):
                 cell.value = "" if pd.isna(val) else str(val)
                 cell.alignment = Alignment(horizontal="left", vertical="center")
                 continue
 
-            # Numeric Value
-            if not isinstance(val, (int, float, np.integer, np.floating)):
+            # Non-numeric or boolean value
+            if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
                 cell.value = str(val)
-                cell.alignment = Alignment(horizontal="center", vertical="center")
+                cell.alignment = Alignment(horizontal="left" if c_idx == 1 else "center", vertical="center")
                 continue
 
             num_val = float(val)
-            cell.value = num_val
+            # Guard non-finite floats (Inf/-Inf) so Excel XML stays valid and readable
+            if not np.isfinite(num_val):
+                cell.value = "∞" if num_val > 0 else "-∞"
+                cell.alignment = Alignment(horizontal="right", vertical="center")
+                continue
+
+            is_int_val = isinstance(val, (int, np.integer))
+            cell.value = int(val) if is_int_val else num_val
             cell.alignment = Alignment(horizontal="right", vertical="center")
 
             # Determine Number Format
+            c_name = str(col_name).lower()
             if number_format:
                 cell.number_format = number_format
             elif is_metrics_sheet:
-                col_header = str(col_name).lower()
-                if any(kw in metric_name for kw in ["retorno", "cagr", "volatilidad", "drawdown", "var", "cvar", "rendimiento", "%", "alfa", "r²"]):
-                    cell.number_format = "0.00%"
-                elif any(kw in metric_name for kw in ["sharpe", "sortino", "calmar", "beta", "ratio", "entropía"]):
-                    cell.number_format = "0.000"
-                elif "días" in metric_name or "days" in metric_name or "hhi" in metric_name or "enc" in metric_name:
+                if "días" in metric_name or "days" in metric_name or "hhi" in metric_name:
                     cell.number_format = "#,##0"
+                elif "(enc)" in metric_name or "enc " in metric_name or "número efectivo" in metric_name or "numero efectivo" in metric_name:
+                    cell.number_format = "0.00"
+                elif any(kw in metric_name for kw in ["retorno", "cagr", "volatilidad", "drawdown", "var", "cvar", "rendimiento", "%", "alfa", "r²"]):
+                    cell.number_format = "0.00%"
+                elif any(kw in metric_name for kw in ["sharpe", "sortino", "calmar", "beta", "ratio", "entropía", "choueifaty"]):
+                    cell.number_format = "0.000"
                 else:
                     cell.number_format = "0.0000"
             elif is_weights_sheet:
-                # If column is Retorno or Volatilidad -> %, if Sharpe or Beta -> 0.000, else weight %
-                c_name = str(col_name).lower()
-                if "sharpe" in c_name or "beta" in c_name:
+                # If column is an individual asset stat (Sharpe Individual, Beta) -> 0.000;
+                # portfolio weights (including "Máximo Sharpe" / "Max Sharpe") and Retorno/Volatilidad -> %
+                is_ratio_stat = ("beta" in c_name) or (
+                    "sharpe" in c_name and not any(pk in c_name for pk in ["máx", "max", "cartera", "portafolio"])
+                )
+                if is_ratio_stat:
                     cell.number_format = "0.000"
                 elif "retorno" in c_name or "volatilidad" in c_name or "peso" in c_name or "%" in c_name or c_idx > 1:
                     cell.number_format = "0.00%"
                 else:
                     cell.number_format = "0.0000"
+            elif is_weights_table:
+                if c_idx > 1:
+                    cell.number_format = "0.00%"
+                elif is_int_val:
+                    cell.number_format = "#,##0"
+                else:
+                    cell.number_format = "0.0000"
+            elif is_cones_table:
+                if c_idx == 1 or "paso" in c_name or "día" in c_name or "day" in c_name:
+                    cell.number_format = "#,##0"
+                else:
+                    cell.number_format = "$#,##0.00"
             elif is_wealth_sheet:
-                c_name = str(col_name).lower()
-                if "drawdown" in c_name or "dd" in c_name or "%" in c_name:
+                if "drawdown" in c_name or c_name.startswith("dd ") or "%" in c_name:
                     cell.number_format = "0.00%"
                 else:
                     cell.number_format = "$#,##0.00"
             else:
-                c_name = str(col_name).lower()
-                if "%" in c_name or "retorno" in c_name or "volatilidad" in c_name or "peso" in c_name:
-                    cell.number_format = "0.00%"
-                elif "sharpe" in c_name or "ratio" in c_name or "beta" in c_name:
-                    cell.number_format = "0.000"
-                elif "capital" in c_name or "$" in c_name:
+                if "capital" in c_name or "$" in c_name or "(usd)" in c_name or "percentil" in c_name:
                     cell.number_format = "$#,##0.00"
+                elif any(kw in c_name for kw in ["retorno", "volatilidad", "peso", "rendimiento", "drawdown", "var ", "cvar", "%"]):
+                    cell.number_format = "0.00%"
+                elif any(kw in c_name for kw in ["sharpe", "sortino", "calmar", "ratio", "beta"]):
+                    cell.number_format = "0.000"
+                elif is_int_val:
+                    cell.number_format = "#,##0"
                 elif abs(num_val) < 0.001 and num_val != 0.0:
                     cell.number_format = "0.000000"
                 elif abs(num_val) < 1.0:
@@ -877,9 +915,15 @@ def _write_styled_dataframe(
         for c_idx in range(2, len(headers) + 1):
             col_letter = get_column_letter(c_idx)
             c_name = str(headers[c_idx - 1]).lower()
+            col_series = df.iloc[:, c_idx - 1]
             cell_sum = ws.cell(row=tot_row, column=c_idx)
-            # Only put SUM on weight columns
-            if not any(kw in c_name for kw in ["beta", "sharpe", "retorno", "volatilidad"]):
+            is_numeric_col = pd.api.types.is_numeric_dtype(col_series)
+            is_non_weight_stat = (
+                any(kw in c_name for kw in ["beta", "retorno", "volatilidad", "nombre", "descrip", "sector", "país", "pais", "clase"])
+                or ("sharpe" in c_name and not any(pk in c_name for pk in ["máx", "max", "cartera", "portafolio"]))
+            )
+            # Only put SUM on numeric portfolio weight columns
+            if is_numeric_col and not is_non_weight_stat:
                 cell_sum.value = f"=SUM({col_letter}{start_row + 1}:{col_letter}{tot_row - 1})"
                 cell_sum.number_format = "0.00%"
             else:

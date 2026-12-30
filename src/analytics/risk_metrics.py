@@ -820,20 +820,38 @@ def compute_portfolio_risk_metrics(
     if benchmark_returns is not None:
         port_beta = calculate_beta(port_returns, benchmark_returns)
         if isinstance(benchmark_returns, pd.Series):
-            m_arr = benchmark_returns.dropna().values
+            aligned_bm = pd.concat([port_returns, benchmark_returns], axis=1).dropna()
+            if len(aligned_bm) > 0:
+                p_aligned = aligned_bm.iloc[:, 0].values.astype(np.float64)
+                m_aligned = aligned_bm.iloc[:, 1].values.astype(np.float64)
+                m_for_mean = m_aligned
+            else:
+                # Disjoint date indices: no overlapping observations for R^2
+                p_aligned = np.array([], dtype=np.float64)
+                m_aligned = np.array([], dtype=np.float64)
+                m_for_mean = benchmark_returns.dropna().values.astype(np.float64)
         else:
-            m_arr = np.asarray(benchmark_returns, dtype=np.float64).ravel()
-        m_ann_ret = float(np.mean(m_arr) * ann_factor) if len(m_arr) > 0 else ann_return
+            m_raw = np.asarray(benchmark_returns, dtype=np.float64).ravel()
+            min_l = min(len(ret_arr), len(m_raw))
+            p_aligned = ret_arr[:min_l]
+            m_aligned = m_raw[:min_l]
+            m_for_mean = m_aligned
+
+        m_ann_ret = float(np.mean(m_for_mean) * ann_factor) if len(m_for_mean) > 0 else ann_return
         jensen_alpha = calculate_jensen_alpha(
             portfolio_return=ann_return,
             benchmark_return=m_ann_ret,
             beta=port_beta,
             rf=rf,
         )
-        if len(m_arr) > 1 and len(ret_arr) > 1:
-            min_l = min(len(ret_arr), len(m_arr))
-            corr_val = float(np.corrcoef(ret_arr[:min_l], m_arr[:min_l])[0, 1])
-            r_squared = float(corr_val ** 2) if not np.isnan(corr_val) else 0.0
+        if len(m_aligned) > 1 and len(p_aligned) == len(m_aligned):
+            if float(np.std(p_aligned)) > 1e-12 and float(np.std(m_aligned)) > 1e-12:
+                corr_val = float(np.corrcoef(p_aligned, m_aligned)[0, 1])
+                r_squared = float(corr_val ** 2) if not np.isnan(corr_val) else 0.0
+            else:
+                r_squared = 0.0
+        else:
+            r_squared = 0.0
 
     return PortfolioRiskMetrics(
         annualized_return=ann_return,

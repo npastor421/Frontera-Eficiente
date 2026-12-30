@@ -1,4 +1,4 @@
-﻿"""
+"""
 Broker Holdings Report Parser and Ticker Normalizer.
 
 Parses portfolio holdings reports exported from major Argentine and global brokers
@@ -236,9 +236,9 @@ def parse_broker_holdings(
 
     # Fallbacks if regex didn't catch specific names
     if not col_map["ticker"]:
-        # Use first string column
+        # Use first string column (supports both pandas 2 object dtype and pandas 3 StringDtype)
         for col in df_raw.columns:
-            if df_raw[col].dtype == object:
+            if pd.api.types.is_string_dtype(df_raw[col]) or df_raw[col].dtype == object:
                 col_map["ticker"] = col
                 break
 
@@ -317,8 +317,8 @@ def parse_broker_holdings(
     consolidated_pcts: Dict[str, float] = {}
     for item in parsed_items:
         t = item.normalized_ticker
-        if sum_w > 1.0:
-            # Use percentage column
+        if sum_w > 1e-6:
+            # Use percentage/decimal weight column (handles both 0-1 and 0-100 scales)
             pct = (item.weight_pct / sum_w) * 100.0
         elif sum_v > 0.0:
             # Use monetary valuation column
@@ -330,12 +330,13 @@ def parse_broker_holdings(
         item.weight_pct = round(pct, 2)
         consolidated_pcts[t] = consolidated_pcts.get(t, 0.0) + pct
 
-    # Round and balance to exactly 100.00%
+    # Round and balance to exactly 100.00% on the largest-weight ticker to avoid negatives
     norm_tickers = list(consolidated_pcts.keys())
     rounded_pcts = {t: round(consolidated_pcts[t], 2) for t in norm_tickers}
     diff = round(100.0 - sum(rounded_pcts.values()), 2)
     if abs(diff) > 0.0 and len(norm_tickers) > 0:
-        rounded_pcts[norm_tickers[0]] = round(rounded_pcts[norm_tickers[0]] + diff, 2)
+        anchor_t = max(norm_tickers, key=lambda t: rounded_pcts[t])
+        rounded_pcts[anchor_t] = round(rounded_pcts[anchor_t] + diff, 2)
 
     weights_1_0 = {t: round(rounded_pcts[t] / 100.0, 6) for t in norm_tickers}
 
